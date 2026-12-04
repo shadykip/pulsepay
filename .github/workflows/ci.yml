@@ -78,7 +78,7 @@ jobs:
       - name: Setup Go 1.23
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version-file: services/dispatcher/go.mod
           cache-dependency-path: services/dispatcher/go.sum
 
       - name: Vet and Build Go Binary
