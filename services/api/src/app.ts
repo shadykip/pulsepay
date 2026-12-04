@@ -1,3 +1,4 @@
+import cors from '@fastify/cors';
 import Fastify from 'fastify';
 import { pool } from './db/postgres.js';
 import { redis } from './db/redis.js';
@@ -10,6 +11,7 @@ import { register, httpRequestDuration } from './metrics.js';
 
 export function buildApp() {
   const app = Fastify({ logger: process.env.NODE_ENV !== 'test' });
+  app.register(cors, { origin: true });
 
   app.addHook('onRequest', async (request) => {
     (request as any)._metricsStart = process.hrtime.bigint();
