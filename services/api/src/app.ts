@@ -6,10 +6,25 @@ import { dlqRoutes } from './routes/dlq.js';
 import { mpesaRoutes } from './routes/mpesa.js';
 import { ledgerRoutes } from './routes/ledger.js';
 import { payoutRoutes } from './routes/payouts.js';
-import { register } from './metrics.js';
+import { register, httpRequestDuration } from './metrics.js';
 
 export function buildApp() {
   const app = Fastify({ logger: process.env.NODE_ENV !== 'test' });
+
+  app.addHook('onRequest', async (request) => {
+    (request as any)._metricsStart = process.hrtime.bigint();
+  });
+
+  app.addHook('onResponse', async (request, reply) => {
+    const start: bigint | undefined = (request as any)._metricsStart;
+    if (!start) return;
+    const durationSec = Number(process.hrtime.bigint() - start) / 1e9;
+    const route = request.routeOptions?.url ?? request.url.split('?')[0];
+    httpRequestDuration.observe(
+      { method: request.method, route, status_code: String(reply.statusCode) },
+      durationSec
+    );
+  });
 
   app.get('/health', async (_request, reply) => {
     await pool.query('SELECT 1');

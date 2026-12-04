@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { pool, withTransaction } from '../db/postgres.js';
 import { acquireLock, releaseLock } from '../db/redis.js';
+import { paymentsTotal, idempotentReplaysTotal } from '../metrics.js';
 
 export interface CreatePaymentInput {
   merchantId: string;
@@ -49,6 +50,7 @@ export async function processPaymentIntent(input: CreatePaymentInput): Promise<S
       };
     }
     if (row.status === 'COMPLETED') {
+      idempotentReplaysTotal.inc();
       return { statusCode: row.response_code, body: row.response_body, idempotentReplay: true };
     }
   }
@@ -82,7 +84,8 @@ export async function processPaymentIntent(input: CreatePaymentInput): Promise<S
           };
         }
         if (row.status === 'COMPLETED') {
-          return { statusCode: row.response_code, body: row.response_body, idempotentReplay: true };
+          idempotentReplaysTotal.inc();
+      return { statusCode: row.response_code, body: row.response_body, idempotentReplay: true };
         }
       }
 
@@ -155,6 +158,7 @@ export async function processPaymentIntent(input: CreatePaymentInput): Promise<S
         [input.merchantId, input.idempotencyKey, requestHash, JSON.stringify(responseBody)]
       );
 
+      paymentsTotal.inc({ currency: input.currency });
       return { statusCode: 201, body: responseBody };
     });
   } finally {
