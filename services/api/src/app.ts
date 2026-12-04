@@ -4,6 +4,7 @@ import { redis } from './db/redis.js';
 import { paymentRoutes } from './routes/payments.js';
 import { dlqRoutes } from './routes/dlq.js';
 import { mpesaRoutes } from './routes/mpesa.js';
+import { ledgerRoutes } from './routes/ledger.js';
 import { register } from './metrics.js';
 
 export function buildApp() {
@@ -23,5 +24,6 @@ export function buildApp() {
   app.register(paymentRoutes);
   app.register(dlqRoutes);
   app.register(mpesaRoutes);
+  app.register(ledgerRoutes);
   return app;
 }

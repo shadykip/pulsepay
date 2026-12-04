@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { pool } from '../../db/postgres.js';
 import { redis } from '../../db/redis.js';
 import { DarajaClient } from './darajaClient.js';
 import { paymentsTotal, idempotentReplaysTotal } from '../../metrics.js';
+import { mpesaReconciliationQueue } from '../../workers/mpesaReconciliationWorker.js';
 
 const RELEASE_LOCK_LUA = `
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -45,6 +47,19 @@ export class MpesaService {
       return `254${digits}`;
     }
     throw new Error('Invalid Kenyan MSISDN format. Expected 2547XXXXXXXX, 07XXXXXXXX, or 01XXXXXXXX');
+  }
+
+  public calculateFeeSplit(amountMinor: number): {
+    grossMinor: number;
+    feeMinor: number;
+    netMerchantMinor: number;
+    feeBps: number;
+  } {
+    const rawBps = Number(process.env.PLATFORM_FEE_BPS ?? '0');
+    const feeBps = Number.isFinite(rawBps) && rawBps > 0 ? Math.min(Math.floor(rawBps), 5000) : 0;
+    const feeMinor = feeBps > 0 ? Math.floor((amountMinor * feeBps) / 10000) : 0;
+    const netMerchantMinor = amountMinor - feeMinor;
+    return { grossMinor: amountMinor, feeMinor, netMerchantMinor, feeBps };
   }
 
   public async initiateStkPayment(input: CreateMpesaStkInput) {
@@ -98,7 +113,6 @@ export class MpesaService {
         };
       }
 
-      // 1. Trigger STK Push on Safaricom Daraja
       const stkRes = await this.daraja.initiateStkPush({
         phoneNumber: normalizedPhone,
         amountKes,
@@ -106,7 +120,6 @@ export class MpesaService {
         transactionDesc: 'PulsePay',
       });
 
-      // 2. Persist PENDING payment_intent + COMPLETED idempotency snapshot
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -153,6 +166,24 @@ export class MpesaService {
 
         await client.query('COMMIT');
 
+        // Schedule delayed Daraja STK Query fallback in case callback drops
+        const queryDelayMs = Number(process.env.MPESA_STK_QUERY_DELAY_MS ?? '45000');
+        await mpesaReconciliationQueue.add(
+          'query-stk-status',
+          {
+            payment_intent_id: intent.id,
+            checkout_request_id: intent.provider_checkout_id,
+          },
+          {
+            jobId: `stk-query-${intent.id}`,
+            delay: Number.isFinite(queryDelayMs) && queryDelayMs >= 0 ? queryDelayMs : 45000,
+            attempts: 3,
+            backoff: { type: 'exponential', delay: 5000 },
+            removeOnComplete: 100,
+            removeOnFail: 100,
+          }
+        );
+
         return {
           statusCode: 202,
           replayed: false,
@@ -166,6 +197,182 @@ export class MpesaService {
       }
     } finally {
       await redis.eval(RELEASE_LOCK_LUA, 1, lockKey, lockToken);
+    }
+  }
+
+  private async settleLockedIntent(
+    client: PoolClient,
+    intent: any,
+    mpesaReceipt: string,
+    settlementSource: 'DARAJA_CALLBACK' | 'STK_QUERY_FALLBACK'
+  ) {
+    if (intent.status !== 'PENDING') {
+      return { acknowledged: true, action: 'already_processed', status: intent.status };
+    }
+
+    const grossMinor = Number(intent.amount_minor);
+    const { feeMinor, netMerchantMinor } = this.calculateFeeSplit(grossMinor);
+
+    await client.query(
+      `UPDATE payment_intents
+       SET status = 'SETTLED', provider_receipt = $2, updated_at = NOW()
+       WHERE id = $1`,
+      [intent.id, mpesaReceipt]
+    );
+
+    const clearingRes = await client.query(
+      `SELECT id FROM ledger_accounts
+       WHERE merchant_id IS NULL AND account_type = 'CLEARING' AND currency = 'KES'
+       LIMIT 1`
+    );
+
+    const merchantAcctRes = await client.query(
+      `INSERT INTO ledger_accounts (merchant_id, account_type, currency)
+       VALUES ($1, 'MERCHANT_PAYABLE', 'KES')
+       ON CONFLICT (merchant_id, account_type, currency) DO UPDATE SET currency = EXCLUDED.currency
+       RETURNING id`,
+      [intent.merchant_id]
+    );
+
+    // 1. DEBIT global CLEARING for full gross amount
+    await client.query(
+      `INSERT INTO ledger_entries (payment_intent_id, account_id, direction, amount_minor)
+       VALUES ($1, $2, 'DEBIT', $3)`,
+      [intent.id, clearingRes.rows[0].id, grossMinor]
+    );
+
+    // 2. CREDIT MERCHANT_PAYABLE for net amount after any platform fee
+    if (netMerchantMinor > 0) {
+      await client.query(
+        `INSERT INTO ledger_entries (payment_intent_id, account_id, direction, amount_minor)
+         VALUES ($1, $2, 'CREDIT', $3)`,
+        [intent.id, merchantAcctRes.rows[0].id, netMerchantMinor]
+      );
+    }
+
+    // 3. CREDIT PLATFORM_REVENUE if platform fee > 0
+    if (feeMinor > 0) {
+      let platformAcctRes = await client.query(
+        `SELECT id FROM ledger_accounts
+         WHERE merchant_id IS NULL AND account_type = 'PLATFORM_REVENUE' AND currency = 'KES'
+         LIMIT 1`
+      );
+      if (platformAcctRes.rows.length === 0) {
+        platformAcctRes = await client.query(
+          `INSERT INTO ledger_accounts (merchant_id, account_type, currency)
+           VALUES (NULL, 'PLATFORM_REVENUE', 'KES')
+           RETURNING id`
+        );
+      }
+
+      await client.query(
+        `INSERT INTO ledger_entries (payment_intent_id, account_id, direction, amount_minor)
+         VALUES ($1, $2, 'CREDIT', $3)`,
+        [intent.id, platformAcctRes.rows[0].id, feeMinor]
+      );
+    }
+
+    const eventId = crypto.randomUUID();
+    const eventPayload = {
+      event_id: eventId,
+      event_type: 'payment.settled',
+      occurred_at: new Date().toISOString(),
+      data: {
+        payment_intent_id: intent.id,
+        merchant_id: intent.merchant_id,
+        external_reference: intent.external_reference,
+        amount_minor: grossMinor,
+        fee_minor: feeMinor,
+        net_merchant_minor: netMerchantMinor,
+        currency: 'KES',
+        provider: 'MPESA_STK',
+        settlement_source: settlementSource,
+        mpesa_receipt: mpesaReceipt,
+        customer_msisdn: intent.customer_msisdn,
+        status: 'SETTLED',
+      },
+    };
+
+    await client.query(
+      `INSERT INTO outbox_events (id, aggregate_type, aggregate_id, partition_key, topic, payload, status)
+       VALUES ($1, 'PAYMENT_INTENT', $2, $3, 'payments.settled', $4::jsonb, 'PENDING')`,
+      [eventId, intent.id, intent.merchant_id, JSON.stringify(eventPayload)]
+    );
+
+    return {
+      acknowledged: true,
+      action: 'settled',
+      settlement_source: settlementSource,
+      payment_intent_id: intent.id,
+      mpesa_receipt: mpesaReceipt,
+      fee_minor: feeMinor,
+      net_merchant_minor: netMerchantMinor,
+    };
+  }
+
+  public async settleIntentById(
+    paymentIntentId: string,
+    mpesaReceipt: string,
+    settlementSource: 'DARAJA_CALLBACK' | 'STK_QUERY_FALLBACK'
+  ) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const intentRes = await client.query(
+        `SELECT * FROM payment_intents WHERE id = $1 FOR UPDATE`,
+        [paymentIntentId]
+      );
+      if (intentRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { acknowledged: true, action: 'not_found' };
+      }
+      const result = await this.settleLockedIntent(
+        client,
+        intentRes.rows[0],
+        mpesaReceipt,
+        settlementSource
+      );
+      await client.query('COMMIT');
+      if (result.action === 'settled') {
+        paymentsTotal.inc({ currency: 'KES' });
+      }
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  public async failIntentById(paymentIntentId: string, reason: string) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const intentRes = await client.query(
+        `SELECT * FROM payment_intents WHERE id = $1 FOR UPDATE`,
+        [paymentIntentId]
+      );
+      if (intentRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { acknowledged: true, action: 'not_found' };
+      }
+      const intent = intentRes.rows[0];
+      if (intent.status !== 'PENDING') {
+        await client.query('COMMIT');
+        return { acknowledged: true, action: 'already_processed', status: intent.status };
+      }
+      await client.query(
+        `UPDATE payment_intents SET status = 'FAILED', updated_at = NOW() WHERE id = $1`,
+        [intent.id]
+      );
+      await client.query('COMMIT');
+      return { acknowledged: true, action: 'marked_failed', resultDesc: reason };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
   }
 
@@ -208,70 +415,18 @@ export class MpesaService {
       const receiptItem = items.find((i) => i.Name === 'MpesaReceiptNumber');
       const mpesaReceipt = receiptItem?.Value ? String(receiptItem.Value) : `MPESA-${Date.now()}`;
 
-      // 1. Mark payment_intent SETTLED
-      await client.query(
-        `UPDATE payment_intents
-         SET status = 'SETTLED', provider_receipt = $2, updated_at = NOW()
-         WHERE id = $1`,
-        [intent.id, mpesaReceipt]
-      );
-
-      // 2. Fetch platform CLEARING account & merchant MERCHANT_PAYABLE account
-      const clearingRes = await client.query(
-        `SELECT id FROM ledger_accounts
-         WHERE merchant_id IS NULL AND account_type = 'CLEARING' AND currency = 'KES'
-         LIMIT 1`
-      );
-      const merchantAcctRes = await client.query(
-        `INSERT INTO ledger_accounts (merchant_id, account_type, currency)
-         VALUES ($1, 'MERCHANT_PAYABLE', 'KES')
-         ON CONFLICT (merchant_id, account_type, currency) DO UPDATE SET currency = EXCLUDED.currency
-         RETURNING id`,
-        [intent.merchant_id]
-      );
-
-      await client.query(
-        `INSERT INTO ledger_entries (payment_intent_id, account_id, direction, amount_minor)
-         VALUES
-           ($1, $2, 'DEBIT', $4),
-           ($1, $3, 'CREDIT', $4)`,
-        [intent.id, clearingRes.rows[0].id, merchantAcctRes.rows[0].id, intent.amount_minor]
-      );
-
-      // 3. Write Transactional Outbox event (partition_key = merchant_id, topic = 'payments.settled')
-      const eventId = crypto.randomUUID();
-      const eventPayload = {
-        event_id: eventId,
-        event_type: 'payment.settled',
-        occurred_at: new Date().toISOString(),
-        data: {
-          payment_intent_id: intent.id,
-          merchant_id: intent.merchant_id,
-          external_reference: intent.external_reference,
-          amount_minor: Number(intent.amount_minor),
-          currency: 'KES',
-          provider: 'MPESA_STK',
-          mpesa_receipt: mpesaReceipt,
-          customer_msisdn: intent.customer_msisdn,
-          status: 'SETTLED',
-        },
-      };
-
-      await client.query(
-        `INSERT INTO outbox_events (id, aggregate_type, aggregate_id, partition_key, topic, payload, status)
-         VALUES ($1, 'PAYMENT_INTENT', $2, $3, 'payments.settled', $4::jsonb, 'PENDING')`,
-        [eventId, intent.id, intent.merchant_id, JSON.stringify(eventPayload)]
+      const result = await this.settleLockedIntent(
+        client,
+        intent,
+        mpesaReceipt,
+        'DARAJA_CALLBACK'
       );
 
       await client.query('COMMIT');
-      paymentsTotal.inc({ currency: 'KES' });
-
-      return {
-        acknowledged: true,
-        action: 'settled',
-        payment_intent_id: intent.id,
-        mpesa_receipt: mpesaReceipt,
-      };
+      if (result.action === 'settled') {
+        paymentsTotal.inc({ currency: 'KES' });
+      }
+      return result;
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
