@@ -8,7 +8,8 @@
   },
   "scripts": {
     "test": "echo 'No root tests configured yet'",
-    "prepare": "husky"
+    "prepare": "husky",
+    "bench": "node scripts/loadtest.mjs"
   },
   "keywords": [],
   "author": "",

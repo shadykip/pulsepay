@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { pool, withTransaction } from '../db/postgres.js';
 import { acquireLock, releaseLock } from '../db/redis.js';
 import { DarajaClient } from '../providers/mpesa/darajaClient.js';
-import { idempotentReplaysTotal } from '../metrics.js';
+import { idempotentReplaysTotal, payoutsTotal } from '../metrics.js';
 
 export interface CreateB2cPayoutInput {
   merchantId: string;
@@ -224,6 +224,7 @@ export class PayoutService {
           return body;
         });
 
+        payoutsTotal.inc({ status: 'PENDING', currency: 'KES' });
         return { statusCode: 202, replayed: false, body: responseBody };
       } catch (darajaErr: any) {
         await this.reverseFailedPayout(
@@ -371,6 +372,7 @@ export class PayoutService {
         ]
       );
 
+      payoutsTotal.inc({ status: 'SETTLED', currency: payout.currency });
       return {
         acknowledged: true,
         action: 'settled',
