@@ -10,6 +10,7 @@ services:
       - "${POSTGRES_HOST_PORT:-5435}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./services/api/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pulsepay -d pulsepay_ledger"]
       interval: 5s
@@ -21,7 +22,7 @@ services:
     container_name: pulsepay-redis
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "${REDIS_HOST_PORT:-6380}:6379"
+      - "${REDIS_HOST_PORT:-6389}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -56,6 +57,64 @@ services:
       interval: 10s
       timeout: 10s
       retries: 5
+
+  api:
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    container_name: pulsepay-api
+    ports:
+      - "3000:3000"
+    environment:
+      API_PORT: 3000
+      DATABASE_URL: postgresql://pulsepay:pulsepay_secret@postgres:5432/pulsepay_ledger
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:29092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  dispatcher:
+    build:
+      context: ./services/dispatcher
+      dockerfile: Dockerfile
+    container_name: pulsepay-dispatcher
+    environment:
+      DATABASE_URL: postgresql://pulsepay:pulsepay_secret@postgres:5432/pulsepay_ledger
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:29092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: pulsepay-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - api
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: pulsepay-grafana
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: pulsepay_admin
+    depends_on:
+      - prometheus
 
 volumes:
   postgres_data:
