@@ -2,6 +2,10 @@ import { config } from './config.js';
 import { buildApp } from './app.js';
 import { startOutboxRelay, stopOutboxRelay } from './workers/outboxRelay.js';
 import { startWebhookRetryWorker, stopWebhookRetryWorker } from './workers/webhookRetryWorker.js';
+import {
+  startMpesaReconciliationWorker,
+  stopMpesaReconciliationWorker,
+} from './workers/mpesaReconciliationWorker.js';
 import { pool } from './db/postgres.js';
 import { redis } from './db/redis.js';
 
@@ -11,6 +15,7 @@ const start = async () => {
   try {
     await startOutboxRelay(500);
     await startWebhookRetryWorker();
+    await startMpesaReconciliationWorker();
     await app.listen({ port: config.port, host: '0.0.0.0' });
   } catch (err) {
     app.log.error(err);
@@ -20,6 +25,7 @@ const start = async () => {
 
 const shutdown = async (signal: string) => {
   app.log.info(`Received ${signal}, shutting down gracefully...`);
+  await stopMpesaReconciliationWorker();
   await stopWebhookRetryWorker();
   await stopOutboxRelay();
   await app.close();

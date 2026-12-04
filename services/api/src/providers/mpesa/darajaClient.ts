@@ -16,6 +16,15 @@ export interface StkPushResponse {
   CustomerMessage: string;
 }
 
+export interface StkQueryResponse {
+  ResponseCode: string;
+  ResponseDescription: string;
+  MerchantRequestID: string;
+  CheckoutRequestID: string;
+  ResultCode: string;
+  ResultDesc: string;
+}
+
 export class DarajaClient {
   private readonly baseUrl: string;
   private readonly consumerKey: string;
@@ -85,7 +94,6 @@ export class DarajaClient {
     }
 
     const data = (await res.json()) as { access_token: string; expires_in?: string };
-    // Cache for 55 minutes (Daraja tokens expire in 3599s)
     await redis.set(cacheKey, data.access_token, 'EX', 3300);
     return data.access_token;
   }
@@ -133,6 +141,55 @@ export class DarajaClient {
     if (!res.ok || data.ResponseCode !== '0') {
       throw new Error(
         `Daraja STK Push rejected: ${data.errorMessage ?? data.ResponseDescription ?? res.status}`
+      );
+    }
+
+    return data;
+  }
+
+  public async queryStkPushStatus(checkoutRequestId: string): Promise<StkQueryResponse> {
+    if (this.mockMode) {
+      const mockResultCode = process.env.MPESA_MOCK_QUERY_RESULT_CODE ?? '0';
+      const descriptions: Record<string, string> = {
+        '0': 'The service request is processed successfully.',
+        '1032': 'Request cancelled by user',
+        '1037': 'DS timeout user cannot be reached',
+        '4999': 'Transaction is still under processing',
+      };
+      return {
+        ResponseCode: '0',
+        ResponseDescription: 'The service request has been accepted successfully',
+        MerchantRequestID: `mock-mr-query`,
+        CheckoutRequestID: checkoutRequestId,
+        ResultCode: mockResultCode,
+        ResultDesc: descriptions[mockResultCode] ?? 'Mock query status',
+      };
+    }
+
+    const token = await this.getAccessToken();
+    const timestamp = this.getNairobiTimestamp();
+    const password = this.generatePassword(timestamp);
+
+    const payload = {
+      BusinessShortCode: this.shortCode,
+      Password: password,
+      Timestamp: timestamp,
+      CheckoutRequestID: checkoutRequestId,
+    };
+
+    const res = await fetch(`${this.baseUrl}/mpesa/stkpushquery/v1/query`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = (await res.json()) as StkQueryResponse & { errorMessage?: string };
+    if (!res.ok) {
+      throw new Error(
+        `Daraja STK Query failed (${res.status}): ${data.errorMessage ?? data.ResponseDescription ?? 'Unknown error'}`
       );
     }
 
