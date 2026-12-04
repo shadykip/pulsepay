@@ -3,6 +3,7 @@ import { pool } from './db/postgres.js';
 import { redis } from './db/redis.js';
 import { paymentRoutes } from './routes/payments.js';
 import { dlqRoutes } from './routes/dlq.js';
+import { mpesaRoutes } from './routes/mpesa.js';
 import { register } from './metrics.js';
 
 export function buildApp() {
@@ -21,5 +22,6 @@ export function buildApp() {
 
   app.register(paymentRoutes);
   app.register(dlqRoutes);
+  app.register(mpesaRoutes);
   return app;
 }

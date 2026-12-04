@@ -38,6 +38,7 @@ jobs:
 
     env:
       NODE_ENV: test
+      MPESA_MOCK_MODE: "true"
       POSTGRES_HOST: localhost
       POSTGRES_PORT: 5435
       POSTGRES_HOST_PORT: 5435
@@ -70,6 +71,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y postgresql-client
           PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -v ON_ERROR_STOP=1 -f services/api/migrations/001_init_ledger_and_outbox.sql
           PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -v ON_ERROR_STOP=1 -f services/api/migrations/002_webhook_deliveries.sql
+          PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -v ON_ERROR_STOP=1 -f services/api/migrations/003_mpesa_provider_fields.sql
 
       - name: Build TypeScript
         working-directory: services/api

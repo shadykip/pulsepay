@@ -65,6 +65,8 @@ services:
     container_name: pulsepay-api
     ports:
       - "3000:3000"
+    env_file:
+      - .env
     environment:
       API_PORT: 3000
       DATABASE_URL: postgresql://pulsepay:pulsepay_secret@postgres:5432/pulsepay_ledger
