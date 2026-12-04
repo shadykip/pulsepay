@@ -38,8 +38,17 @@ jobs:
 
     env:
       NODE_ENV: test
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: 5435
       POSTGRES_HOST_PORT: 5435
+      POSTGRES_USER: pulsepay
+      POSTGRES_PASSWORD: pulsepay_secret
+      POSTGRES_DB: pulsepay_ledger
+      DATABASE_URL: postgresql://pulsepay:pulsepay_secret@localhost:5435/pulsepay_ledger
+      REDIS_HOST: localhost
+      REDIS_PORT: 6389
       REDIS_HOST_PORT: 6389
+      REDIS_URL: redis://localhost:6389
 
     steps:
       - name: Checkout repository
@@ -58,7 +67,9 @@ jobs:
 
       - name: Apply PostgreSQL migrations
         run: |
-          PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -f services/api/migrations/001_init_ledger_and_outbox.sql && PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -f services/api/migrations/002_webhook_deliveries.sql
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -v ON_ERROR_STOP=1 -f services/api/migrations/001_init_ledger_and_outbox.sql
+          PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -v ON_ERROR_STOP=1 -f services/api/migrations/002_webhook_deliveries.sql
 
       - name: Build TypeScript
         working-directory: services/api
@@ -75,7 +86,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Go 1.23
+      - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: services/dispatcher/go.mod
