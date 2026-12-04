@@ -58,7 +58,7 @@ jobs:
 
       - name: Apply PostgreSQL migrations
         run: |
-          PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -f services/api/migrations/001_init_ledger_and_outbox.sql
+          PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -f services/api/migrations/001_init_ledger_and_outbox.sql && PGPASSWORD=pulsepay_secret psql -h localhost -p 5435 -U pulsepay -d pulsepay_ledger -f services/api/migrations/002_webhook_deliveries.sql
 
       - name: Build TypeScript
         working-directory: services/api
