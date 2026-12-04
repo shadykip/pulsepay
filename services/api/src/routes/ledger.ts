@@ -12,7 +12,7 @@ const StatementQuerySchema = z.object({
 });
 
 export async function ledgerRoutes(app: FastifyInstance) {
-  // 1. Paginated Merchant Immutable Ledger Statement
+  // 1. Paginated Merchant Immutable Ledger Statement (Pay-ins + Payouts)
   app.get('/v1/merchants/:merchantId/ledger', async (request, reply) => {
     const paramsParsed = MerchantParamsSchema.safeParse(request.params);
     const queryParsed = StatementQuerySchema.safeParse(request.query);
@@ -26,10 +26,12 @@ export async function ledgerRoutes(app: FastifyInstance) {
     const entriesRes = await pool.query(
       `SELECT
          le.id AS entry_id,
+         CASE WHEN le.payment_intent_id IS NOT NULL THEN 'PAYMENT_INTENT' ELSE 'PAYOUT' END AS entry_type,
          le.payment_intent_id,
-         pi.external_reference,
-         pi.provider,
-         pi.provider_receipt,
+         le.payout_id,
+         COALESCE(pi.external_reference, po.external_reference) AS external_reference,
+         COALESCE(pi.provider, po.provider) AS provider,
+         COALESCE(pi.provider_receipt, po.provider_receipt) AS provider_receipt,
          la.account_type,
          la.currency,
          le.direction,
@@ -37,7 +39,8 @@ export async function ledgerRoutes(app: FastifyInstance) {
          le.created_at
        FROM ledger_entries le
        JOIN ledger_accounts la ON la.id = le.account_id
-       JOIN payment_intents pi ON pi.id = le.payment_intent_id
+       LEFT JOIN payment_intents pi ON pi.id = le.payment_intent_id
+       LEFT JOIN payouts po ON po.id = le.payout_id
        WHERE la.merchant_id = $1
        ORDER BY le.created_at DESC
        LIMIT $2 OFFSET $3`,

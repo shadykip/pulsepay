@@ -5,6 +5,7 @@ import { paymentRoutes } from './routes/payments.js';
 import { dlqRoutes } from './routes/dlq.js';
 import { mpesaRoutes } from './routes/mpesa.js';
 import { ledgerRoutes } from './routes/ledger.js';
+import { payoutRoutes } from './routes/payouts.js';
 import { register } from './metrics.js';
 
 export function buildApp() {
@@ -25,5 +26,6 @@ export function buildApp() {
   app.register(dlqRoutes);
   app.register(mpesaRoutes);
   app.register(ledgerRoutes);
+  app.register(payoutRoutes);
   return app;
 }

@@ -25,6 +25,22 @@ export interface StkQueryResponse {
   ResultDesc: string;
 }
 
+export interface B2cPayoutRequest {
+  originatorConversationId: string;
+  phoneNumber: string;
+  amountKes: number;
+  commandId: 'BusinessPayment' | 'SalaryPayment' | 'PromotionPayment';
+  remarks: string;
+  occasion?: string;
+}
+
+export interface B2cPayoutResponse {
+  ConversationID: string;
+  OriginatorConversationID: string;
+  ResponseCode: string;
+  ResponseDescription: string;
+}
+
 export class DarajaClient {
   private readonly baseUrl: string;
   private readonly consumerKey: string;
@@ -32,6 +48,12 @@ export class DarajaClient {
   private readonly shortCode: string;
   private readonly passkey: string;
   private readonly callbackUrl: string;
+  private readonly initiatorName: string;
+  private readonly initiatorPassword: string;
+  private readonly securityCredential?: string;
+  private readonly publicCertPem?: string;
+  private readonly b2cResultUrl: string;
+  private readonly b2cTimeoutUrl: string;
   private readonly mockMode: boolean;
 
   constructor() {
@@ -48,12 +70,17 @@ export class DarajaClient {
       'bfb279f9aa9bdbcf158e97dd71a467cd2e0c893059b10f78e6b72ada1ed2c919';
     this.callbackUrl =
       process.env.MPESA_CALLBACK_URL ?? 'https://example.com/v1/providers/mpesa/callback';
+    this.initiatorName = process.env.MPESA_INITIATOR_NAME ?? 'testapi';
+    this.initiatorPassword = process.env.MPESA_INITIATOR_PASSWORD ?? 'Safaricom999!*!';
+    this.securityCredential = process.env.MPESA_SECURITY_CREDENTIAL;
+    this.publicCertPem = process.env.MPESA_CERT_PEM;
+    this.b2cResultUrl =
+      process.env.MPESA_B2C_RESULT_URL ?? 'https://example.com/v1/providers/mpesa/b2c/result';
+    this.b2cTimeoutUrl =
+      process.env.MPESA_B2C_TIMEOUT_URL ?? 'https://example.com/v1/providers/mpesa/b2c/timeout';
     this.mockMode = process.env.MPESA_MOCK_MODE === 'true';
   }
 
-  /**
-   * Formats current time as YYYYMMDDHHMMSS in Africa/Nairobi (UTC+3)
-   */
   public getNairobiTimestamp(date = new Date()): string {
     const nairobiMs = date.getTime() + 3 * 60 * 60 * 1000;
     const eat = new Date(nairobiMs);
@@ -70,6 +97,29 @@ export class DarajaClient {
 
   public generatePassword(timestamp: string): string {
     return Buffer.from(`${this.shortCode}${this.passkey}${timestamp}`).toString('base64');
+  }
+
+  public generateSecurityCredential(): string {
+    if (this.securityCredential) {
+      return this.securityCredential;
+    }
+    if (this.publicCertPem) {
+      const normalizedPem = this.publicCertPem.replace(/\\n/g, '\n');
+      const encrypted = crypto.publicEncrypt(
+        {
+          key: normalizedPem,
+          padding: crypto.constants.RSA_PKCS1_PADDING,
+        },
+        Buffer.from(this.initiatorPassword, 'utf8')
+      );
+      return encrypted.toString('base64');
+    }
+    if (this.mockMode) {
+      return Buffer.from(`mock_cred:${this.initiatorName}`).toString('base64');
+    }
+    throw new Error(
+      'Missing MPESA_SECURITY_CREDENTIAL or MPESA_CERT_PEM required for Daraja B2C encryption'
+    );
   }
 
   public async getAccessToken(): Promise<string> {
@@ -190,6 +240,53 @@ export class DarajaClient {
     if (!res.ok) {
       throw new Error(
         `Daraja STK Query failed (${res.status}): ${data.errorMessage ?? data.ResponseDescription ?? 'Unknown error'}`
+      );
+    }
+
+    return data;
+  }
+
+  public async initiateB2cPayout(input: B2cPayoutRequest): Promise<B2cPayoutResponse> {
+    if (this.mockMode) {
+      const uid = crypto.randomUUID().slice(0, 12);
+      return {
+        ConversationID: `AG_${Date.now()}_${uid}`,
+        OriginatorConversationID: input.originatorConversationId,
+        ResponseCode: '0',
+        ResponseDescription: 'Accept the service request successfully.',
+      };
+    }
+
+    const token = await this.getAccessToken();
+    const securityCredential = this.generateSecurityCredential();
+
+    const payload = {
+      OriginatorConversationID: input.originatorConversationId,
+      InitiatorName: this.initiatorName,
+      SecurityCredential: securityCredential,
+      CommandID: input.commandId,
+      Amount: Math.round(input.amountKes),
+      PartyA: this.shortCode,
+      PartyB: input.phoneNumber,
+      Remarks: input.remarks.slice(0, 100),
+      QueueTimeOutURL: this.b2cTimeoutUrl,
+      ResultURL: this.b2cResultUrl,
+      Occassion: (input.occasion ?? 'PulsePayPayout').slice(0, 100),
+    };
+
+    const res = await fetch(`${this.baseUrl}/mpesa/b2c/v3/paymentrequest`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = (await res.json()) as B2cPayoutResponse & { errorMessage?: string };
+    if (!res.ok || data.ResponseCode !== '0') {
+      throw new Error(
+        `Daraja B2C rejected: ${data.errorMessage ?? data.ResponseDescription ?? res.status}`
       );
     }
 
